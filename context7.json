@@ -1,0 +1,24 @@
+{
+  "$schema": "https://context7.com/schema/context7.json",
+  "url": "https://context7.com/wukongim/wukongimfluttersdk",
+  "public_key": "pk_L60ILCRx8vAUTqc0JZ1aw",
+  "projectTitle": "WuKongIM Flutter SDK (wukongimfluttersdk)",
+  "description": "Official WuKongIM v3 full-featured Flutter SDK (`wukongimfluttersdk`) for cross-platform chat apps with local SQLite conversations, unread counts, and offline sync.",
+  "excludeFolders": [
+    ".claude",
+    ".vscode",
+    "test",
+    "build",
+    ".dart_tool"
+  ],
+  "excludeFiles": [
+    "CHANGELOG.md",
+    "pubspec.lock"
+  ],
+  "rules": [
+    "Use `wukongimfluttersdk` (`1.7.9`) for full Flutter chat apps (local conversations, unread counts, offline sync). For lightweight real-time or AI streaming, use `WuKongEasySDK-Flutter` (`1.2.1`).",
+    "Keep all WuKongIM HTTP API (`:5001`) calls (`/user/token`, `/route`, `/channel*`, `/message/*`, `/conversation/*`) inside your trusted backend (BFF); mobile clients connect only to Gateway TCP (`:5100`) or WS (`:5200`).",
+    "Preserve 63-bit Snowflake message IDs as strings (`message_idstr`) when exchanging sync, conversation, or webhook payloads with your backend.",
+    "Refer to `/wukongim/wukongim` (`https://docs.githubim.com/llms.txt`) for WuKongIM v3 server setup (`wukongim dev`, 256-slot single-node cluster) and official Flutter integration guides."
+  ]
+}
