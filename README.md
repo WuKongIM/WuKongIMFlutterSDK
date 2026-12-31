@@ -2,7 +2,13 @@
 
  ![](https://img.shields.io/static/v1?label=platform&message=flutter&color=green) ![](https://img.shields.io/hexpm/l/plug.svg)
 
-[悟空IM](https://github.com/WuKongIM/WuKongIM "文档") flutter sdk 源码 [详细文档](http://githubim.com/sdk/flutter.html "文档")
+[悟空IM](https://github.com/WuKongIM/WuKongIM "文档") Flutter SDK 源码 · [WuKongIM v3 官方文档](https://docs.githubim.com/en/sdk/flutter/quickstart "文档")
+
+## 进阶参考文档（Guides）
+
+- [历史消息查询、同步回调与本地落库机制（`getOrSyncHistoryMessages` / `addOnSyncChannelMsgListener`）](docs/history-sync.md)
+- [跨平台支持（Android / iOS / macOS / Windows）、SQLite 数据库与设备注册（`WKDBHelper` / `deviceFlag` / `deviceID`）](docs/platform-storage-and-device.md)
+- [连接管理、60 秒心跳 PING/PONG 与前后台生命周期（`WKConnectionManager`）](docs/connection-and-lifecycle.md)
 
 ## 快速入门
 
