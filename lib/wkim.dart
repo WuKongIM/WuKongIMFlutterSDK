@@ -26,13 +26,18 @@ class WKIM {
   Options options = Options();
 
   Future<bool> setup(Options opts) async {
+    final previousUid = options.uid ?? '';
+    final nextUid = opts.uid ?? '';
+    if (previousUid.isNotEmpty && previousUid != nextUid) {
+      connectionManager.disconnect(true);
+    }
     options = opts;
     deviceFlagApp = opts.deviceFlag;
     _initNormalMsgContent();
     if (isApp()) {
       bool result = await WKDBHelper.shared.init();
       if (result) {
-        messageManager.updateSendingMsgFail();
+        await messageManager.updateSendingMsgFail();
       }
       return result;
     }

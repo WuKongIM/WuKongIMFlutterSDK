@@ -49,6 +49,9 @@ class MessageDB {
         msg.clientMsgNO = WKIM.shared.messageManager.generateClientMsgNo();
       }
     }
+    if (WKDBHelper.shared.getDB() == null) {
+      return 0;
+    }
     return await WKDBHelper.shared.getDB()!.insert(
         WKDBConst.tableMessage, getMap(msg),
         conflictAlgorithm: ConflictAlgorithm.replace);
@@ -69,6 +72,19 @@ class MessageDB {
     }
     return await WKDBHelper.shared.getDB()!.update(WKDBConst.tableMessage, map,
         where: "client_seq=?", whereArgs: [clientSeq]);
+  }
+
+  Future<int> updateSendingMsgStatusWithClientSeqAndNo(
+      dynamic map, int clientSeq, String clientMsgNO) async {
+    if (WKDBHelper.shared.getDB() == null) {
+      return 0;
+    }
+    return await WKDBHelper.shared.getDB()!.update(
+      WKDBConst.tableMessage,
+      map,
+      where: "client_seq=? and client_msg_no=? and status=?",
+      whereArgs: [clientSeq, clientMsgNO, WKSendMsgResult.sendLoading],
+    );
   }
 
   Future<int> updateMsgWithFieldAndClientMsgNo(
@@ -767,15 +783,18 @@ class MessageDB {
     return list;
   }
 
-  updateSendingMsgFail() {
-    if (WKDBHelper.shared.getDB() == null) {
-      return;
+  Future<int> updateSendingMsgFail() async {
+    final db = WKDBHelper.shared.getDB();
+    if (db == null) {
+      return 0;
     }
+    return await updateSendingMsgFailOnDB(db);
+  }
+
+  Future<int> updateSendingMsgFailOnDB(Database db) async {
     var map = <String, Object>{};
     map['status'] = WKSendMsgResult.sendFail;
-    WKDBHelper.shared
-        .getDB()!
-        .update(WKDBConst.tableMessage, map, where: 'status=0');
+    return await db.update(WKDBConst.tableMessage, map, where: 'status=0');
   }
 
   Future<WKMsg?> queryMaxOrderSeqMsgWithChannel(

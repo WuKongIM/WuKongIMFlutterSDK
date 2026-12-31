@@ -1,8 +1,9 @@
-import 'package:shared_preferences/shared_preferences.dart';
-import 'package:sqflite/sqflite.dart';
 import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:sqflite/sqflite.dart';
 
+import '../common/logs.dart';
 import '../wkim.dart';
 
 class WKDBHelper {
@@ -11,7 +12,15 @@ class WKDBHelper {
   static WKDBHelper get shared => _instance;
   final dbVersion = 1;
   Database? _database;
+  Future<void>? _pendingClose;
+
   Future<bool> init() async {
+    await _waitPendingClose();
+    if (_database != null) {
+      final previousDb = _database!;
+      _database = null;
+      await previousDb.close();
+    }
     var databasesPath = await getDatabasesPath();
     String path = p.join(databasesPath, 'wk_${WKIM.shared.options.uid}.db');
     _database = await openDatabase(
@@ -65,10 +74,41 @@ class WKDBHelper {
     return _database;
   }
 
-  close() {
-    if (_database != null) {
-      _database!.close();
-      _database = null;
+  Future<void> _waitPendingClose() async {
+    final pending = _pendingClose;
+    if (pending != null) {
+      try {
+        await pending;
+      } catch (_) {}
     }
+  }
+
+  Future<void> close({Future<void> Function(Database db)? beforeClose}) {
+    final db = _database;
+    _database = null;
+    if (db == null) {
+      return _pendingClose ?? Future.value();
+    }
+    late final Future<void> closeFuture;
+    closeFuture = () async {
+      try {
+        if (beforeClose != null) {
+          await beforeClose(db);
+        }
+      } catch (e) {
+        Logs.error('数据库关闭前处理失败: $e');
+      } finally {
+        try {
+          await db.close();
+        } catch (e) {
+          Logs.error('关闭数据库失败: $e');
+        }
+        if (identical(_pendingClose, closeFuture)) {
+          _pendingClose = null;
+        }
+      }
+    }();
+    _pendingClose = closeFuture;
+    return closeFuture;
   }
 }

@@ -4,9 +4,11 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 import 'package:connectivity_plus/connectivity_plus.dart';
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:uuid/uuid.dart';
 import 'package:wukongimfluttersdk/db/const.dart';
+import 'package:wukongimfluttersdk/db/message.dart';
 
 import 'package:wukongimfluttersdk/db/wk_db_helper.dart';
 import 'package:wukongimfluttersdk/entity/channel.dart';
@@ -32,38 +34,40 @@ class _WKSocket {
       // 销毁旧的 socket
       _instance!._destroySocket();
     }
-    _instance ??= _WKSocket._internal(socket);
+    _instance = _WKSocket._internal(socket);
     return _instance!;
   }
 
   /// 内部方法：仅销毁 socket，不清除实例
   void _destroySocket() {
     _isListening = false;
+    final socket = _socket;
+    _socket = null;
     try {
-      _socket?.close();
+      socket?.destroy();
     } catch (e) {
       Logs.debug('关闭socket错误: $e');
-    } finally {
-      _socket = null;
     }
   }
 
   void close() {
     _isListening = false;
     _instance = null;
+    final socket = _socket;
+    _socket = null;
     try {
-      _socket?.close();
-      // _socket?.destroy();
-    } finally {
-      _socket = null; // 现在可以将 _socket 设置为 null
+      socket?.destroy();
+    } catch (e) {
+      Logs.debug('关闭socket错误: $e');
     }
   }
 
-  send(Uint8List data) {
+  Future<void> send(Uint8List data) async {
     try {
-      if (_socket?.remotePort != null) {
-        _socket?.add(data); // 使用安全调用操作符
-        return _socket?.flush();
+      final socket = _socket;
+      if (socket != null && socket.remotePort > 0) {
+        socket.add(data);
+        await socket.flush();
       }
     } catch (e) {
       Logs.debug('发送消息错误$e');
@@ -97,12 +101,47 @@ class WKConnectionManager {
   Timer? checkNetworkTimer;
   final heartIntervalSecond = const Duration(seconds: 60);
   final checkNetworkSecond = const Duration(seconds: 1);
+  @visibleForTesting
+  Duration checkNetworkInterval = const Duration(seconds: 1);
+  @visibleForTesting
+  DateTime Function() nowProvider = DateTime.now;
   int unReceivePongCount = 0;
+  int _accountSessionId = 0;
+  int _connectGeneration = 0;
   final LinkedHashMap<int, SendingMsg> _sendingMsgMap = LinkedHashMap();
   HashMap<String, Function(int, int?, ConnectionInfo?)>? _connectionListenerMap;
   _WKSocket? _socket;
   ConnectivityResult? lastConnectivityResult;
   final Connectivity _connectivity = Connectivity();
+
+  int get accountSessionId => _accountSessionId;
+
+  bool isActiveAccountSession(String uid, int sessionId) {
+    final currentUid = WKIM.shared.options.uid ?? '';
+    return currentUid.isNotEmpty &&
+        currentUid == uid &&
+        sessionId == _accountSessionId;
+  }
+
+  bool _isActiveConnectionAttempt(int sessionId, int generation) {
+    return !isDisconnection &&
+        sessionId == _accountSessionId &&
+        generation == _connectGeneration;
+  }
+
+  bool _isCurrentAccountSendingMsg(SendingMsg sendingMsg) {
+    final currentUid = WKIM.shared.options.uid ?? '';
+    if (currentUid.isEmpty) {
+      return false;
+    }
+    if (sendingMsg.sessionId != _accountSessionId) {
+      return false;
+    }
+    if (sendingMsg.uid.isNotEmpty && sendingMsg.uid != currentUid) {
+      return false;
+    }
+    return true;
+  }
 
   addOnConnectionStatus(String key, Function(int, int?, ConnectionInfo?) back) {
     _connectionListenerMap ??= HashMap();
@@ -141,35 +180,46 @@ class WKConnectionManager {
     }
     disconnect(false);
     isDisconnection = false;
+    final sessionId = _accountSessionId;
+    final connectGeneration = ++_connectGeneration;
     if (WKIM.shared.options.getAddr != null) {
       WKIM.shared.options.getAddr!((String addr) {
-        _socketConnect(addr);
+        if (!_isActiveConnectionAttempt(sessionId, connectGeneration)) {
+          return;
+        }
+        _socketConnect(addr, sessionId, connectGeneration);
       });
     } else {
-      _socketConnect(addr!);
+      _socketConnect(addr!, sessionId, connectGeneration);
     }
   }
 
   disconnect(bool isLogout) {
     isDisconnection = true;
-    if (_socket != null) {
-      _socket!.close();
-    }
+    _connectGeneration++;
+    _closeAll();
     if (isLogout) {
       // _isLogout = true;
+      _accountSessionId++;
+      _sendingMsgMap.clear();
+      isReconnection = false;
+      isNetworkUnavailable = false;
+      lastConnectivityResult = null;
       WKIM.shared.options.uid = '';
       WKIM.shared.options.token = '';
-      WKIM.shared.messageManager.updateSendingMsgFail();
-      WKDBHelper.shared.close();
+      WKIM.shared.messageManager.stopCheckMsgNeedUploadTimer();
+      WKIM.shared.channelManager.clearCache();
+      WKDBHelper.shared.close(
+        beforeClose: (db) => MessageDB.shared.updateSendingMsgFailOnDB(db),
+      );
     }
-    _closeAll();
     WKIM.shared.connectionManager.setConnectionStatus(WKConnectStatus.fail);
   }
 
-  _socketConnect(String addr) {
+  _socketConnect(String addr, int sessionId, int connectGeneration) {
     Logs.info("连接地址--->$addr");
     if (addr == '') {
-      _connectFail('连接地址为空');
+      _connectFail('连接地址为空', sessionId, connectGeneration);
       return;
     }
     var addrs = addr.split(":");
@@ -179,12 +229,19 @@ class WKConnectionManager {
       setConnectionStatus(WKConnectStatus.connecting);
       Socket.connect(host, int.parse(port), timeout: const Duration(seconds: 5))
           .then((socket) {
+        if (!_isActiveConnectionAttempt(sessionId, connectGeneration)) {
+          try {
+            socket.destroy();
+          } catch (_) {}
+          return;
+        }
         _socket = _WKSocket.newSocket(socket);
-        _connectSuccess();
+        _connectSuccess(sessionId, connectGeneration);
       }).catchError((err) {
-        _connectFail(err);
-      }).onError((err, stackTrace) {
-        _connectFail(err);
+        if (!_isActiveConnectionAttempt(sessionId, connectGeneration)) {
+          return;
+        }
+        _connectFail(err, sessionId, connectGeneration);
       });
     } catch (e) {
       Logs.error(e.toString());
@@ -192,28 +249,38 @@ class WKConnectionManager {
   }
 
   // socket 连接成功
-  _connectSuccess() {
+  _connectSuccess(int sessionId, int connectGeneration) {
     // 监听消息
     _socket?.listen((Uint8List data) {
+      if (!_isActiveConnectionAttempt(sessionId, connectGeneration)) {
+        return;
+      }
       _cutDatas(data);
       // _decodePacket(data);
     }, () {
-      if (isDisconnection) {
+      if (isDisconnection ||
+          !_isActiveConnectionAttempt(sessionId, connectGeneration)) {
         Logs.debug("登出了");
         return;
       }
       //  isReconnection = true;
       Future.delayed(Duration(milliseconds: reconnMilliseconds), () {
+        if (!_isActiveConnectionAttempt(sessionId, connectGeneration)) {
+          return;
+        }
         connect();
       });
     });
     // 发送连接包
-    _sendConnectPacket();
+    _sendConnectPacket(sessionId, connectGeneration);
   }
 
-  _connectFail(error) {
+  _connectFail(error, int sessionId, int connectGeneration) {
     // _socket?.close();
     Future.delayed(Duration(milliseconds: reconnMilliseconds), () {
+      if (!_isActiveConnectionAttempt(sessionId, connectGeneration)) {
+        return;
+      }
       connect();
     });
   }
@@ -306,7 +373,12 @@ class WKConnectionManager {
 
         // });
         try {
+          final syncSessionId = _accountSessionId;
+          final syncGeneration = _connectGeneration;
           WKIM.shared.conversationManager.setSyncConversation(() {
+            if (!_isActiveConnectionAttempt(syncSessionId, syncGeneration)) {
+              return;
+            }
             setConnectionStatus(WKConnectStatus.syncCompleted);
             _resendMsg();
           });
@@ -332,11 +404,22 @@ class WKConnectionManager {
     } else if (packet.header.packetType == PacketType.sendack) {
       var sendack = packet as SendAckPacket;
       Logs.debug('发送结果：${sendack.reasonCode}');
-      WKIM.shared.messageManager.updateSendResult(sendack.messageID,
-          sendack.clientSeq, sendack.messageSeq, sendack.reasonCode);
-      if (_sendingMsgMap.containsKey(sendack.clientSeq)) {
-        _sendingMsgMap[sendack.clientSeq]!.isCanResend = false;
+      final sendingMsg = _sendingMsgMap[sendack.clientSeq];
+      if (sendingMsg != null) {
+        if (!_isCurrentAccountSendingMsg(sendingMsg)) {
+          sendingMsg.isCanResend = false;
+          _removeSendingMsg();
+          return;
+        }
+        sendingMsg.isCanResend = false;
       }
+      WKIM.shared.messageManager.updateSendResult(
+        sendack.messageID,
+        sendack.clientSeq,
+        sendack.messageSeq,
+        sendack.reasonCode,
+        clientMsgNO: sendingMsg?.sendPacket.clientMsgNO,
+      );
     } else if (packet.header.packetType == PacketType.disconnect) {
       disconnect(true);
       // _closeAll();
@@ -353,8 +436,11 @@ class WKConnectionManager {
     // WKIM.shared.messageManager.updateSendingMsgFail();
     _stopCheckNetworkTimer();
     _stopHeartTimer();
+    _cacheData = null;
+    unReceivePongCount = 0;
     if (_socket != null) {
       _socket!.close();
+      _socket = null;
     }
 
     // WKDBHelper.shared.close();
@@ -370,16 +456,24 @@ class WKConnectionManager {
     _sendPacket(ackPacket);
   }
 
-  _sendConnectPacket() async {
+  _sendConnectPacket(int sessionId, int connectGeneration) async {
+    final uid = WKIM.shared.options.uid ?? '';
+    final token = WKIM.shared.options.token ?? '';
+    if (uid.isEmpty || token.isEmpty) {
+      return;
+    }
     CryptoUtils.init();
-    var deviceID = await _getDeviceID();
+    var deviceID = await _getDeviceID(uid);
+    if (!_isActiveConnectionAttempt(sessionId, connectGeneration)) {
+      return;
+    }
     var connectPacket = ConnectPacket(
-        uid: WKIM.shared.options.uid!,
-        token: WKIM.shared.options.token!,
+        uid: uid,
+        token: token,
         version: WKIM.shared.options.protoVersion,
         clientKey: base64Encode(CryptoUtils.dhPublicKey!),
         deviceID: deviceID,
-        clientTimestamp: DateTime.now().millisecondsSinceEpoch);
+        clientTimestamp: nowProvider().millisecondsSinceEpoch);
     connectPacket.deviceFlag = WKIM.shared.deviceFlagApp;
     _sendPacket(connectPacket);
   }
@@ -393,9 +487,18 @@ class WKConnectionManager {
 
   _startCheckNetworkTimer() {
     _stopCheckNetworkTimer();
-    checkNetworkTimer = Timer.periodic(checkNetworkSecond, (timer) {
+    final sessionId = _accountSessionId;
+    final connectGeneration = _connectGeneration;
+    checkNetworkTimer = Timer.periodic(checkNetworkInterval, (timer) {
+      if (!_isActiveConnectionAttempt(sessionId, connectGeneration)) {
+        _stopCheckNetworkTimer();
+        return;
+      }
       var connectivityResult = _connectivity.checkConnectivity();
       connectivityResult.then((value) {
+        if (!_isActiveConnectionAttempt(sessionId, connectGeneration)) {
+          return;
+        }
         /**
          * 经过查阅 connectivity_plus 官方文档和源码确认：                                                                                                   
           checkConnectivity() 返回的 List<ConnectivityResult> 中，ConnectivityResult.none 只会单独出现，不会和其他连接类型（如 wifi、mobile）混合在同一个列表中。官方文档原文：               
@@ -444,7 +547,13 @@ class WKConnectionManager {
 
   _startHeartTimer() {
     _stopHeartTimer();
+    final sessionId = _accountSessionId;
+    final connectGeneration = _connectGeneration;
     heartTimer = Timer.periodic(heartIntervalSecond, (timer) {
+      if (!_isActiveConnectionAttempt(sessionId, connectGeneration)) {
+        _stopHeartTimer();
+        return;
+      }
       if (unReceivePongCount > 0) {
         Logs.debug('心跳包未收到pong，重连中...');
         isReconnection = false;
@@ -465,6 +574,16 @@ class WKConnectionManager {
   }
 
   sendMessage(WKMsg wkMsg) {
+    final currentUid = WKIM.shared.options.uid ?? '';
+    if (currentUid.isEmpty) {
+      Logs.debug('当前未登录，忽略发送消息：${wkMsg.clientMsgNO}');
+      return;
+    }
+    if (wkMsg.fromUID.isNotEmpty && wkMsg.fromUID != currentUid) {
+      Logs.debug(
+          '账号已切换，忽略旧账号消息发送：from=${wkMsg.fromUID}, current=$currentUid');
+      return;
+    }
     SendPacket packet = SendPacket();
     packet.setting = wkMsg.setting;
     packet.header.noPersist = wkMsg.header.noPersist;
@@ -477,7 +596,7 @@ class WKConnectionManager {
     packet.topic = wkMsg.topicID;
     packet.expire = wkMsg.expireTime;
     packet.payload = wkMsg.content;
-    _addSendingMsg(packet);
+    _addSendingMsg(packet, uid: currentUid, sessionId: _accountSessionId);
     _sendPacket(packet);
   }
 
@@ -589,19 +708,34 @@ class WKConnectionManager {
 
   _resendMsg() async {
     _removeSendingMsg();
-    if (_sendingMsgMap.isNotEmpty) {
-      for (var entry in _sendingMsgMap.entries) {
-        if (entry.value.isCanResend) {
-          Logs.debug("重发消息：${entry.value.sendPacket.clientSeq}");
-          await _sendPacket(entry.value.sendPacket);
-        }
-      }
+    if (_sendingMsgMap.isEmpty) {
+      return;
     }
+    final sessionId = _accountSessionId;
+    final pendingList = List<SendingMsg>.from(_sendingMsgMap.values);
+    for (var sendingMsg in pendingList) {
+      if (sessionId != _accountSessionId || isDisconnection) {
+        break;
+      }
+      if (!sendingMsg.isCanResend || !_isCurrentAccountSendingMsg(sendingMsg)) {
+        sendingMsg.isCanResend = false;
+        continue;
+      }
+      Logs.debug("重发消息：${sendingMsg.sendPacket.clientSeq}");
+      await _sendPacket(sendingMsg.sendPacket);
+    }
+    _removeSendingMsg();
   }
 
-  _addSendingMsg(SendPacket sendPacket) {
+  _addSendingMsg(SendPacket sendPacket,
+      {required String uid, required int sessionId}) {
     _removeSendingMsg();
-    _sendingMsgMap[sendPacket.clientSeq] = SendingMsg(sendPacket);
+    _sendingMsgMap[sendPacket.clientSeq] = SendingMsg(
+      sendPacket,
+      uid: uid,
+      sessionId: sessionId,
+      now: nowProvider(),
+    );
   }
 
   _removeSendingMsg() {
@@ -622,19 +756,24 @@ class WKConnectionManager {
 
   _checkSedingMsg() {
     if (_sendingMsgMap.isNotEmpty) {
-      final it = _sendingMsgMap.entries.iterator;
-      while (it.moveNext()) {
-        var key = it.current.key;
-        var wkSendingMsg = it.current.value;
-        if (wkSendingMsg.sendCount == 5 && wkSendingMsg.isCanResend) {
-          WKIM.shared.messageManager.updateMsgStatusFail(key);
+      final entries = _sendingMsgMap.entries.toList();
+      for (var entry in entries) {
+        var key = entry.key;
+        var wkSendingMsg = entry.value;
+        if (!_isCurrentAccountSendingMsg(wkSendingMsg)) {
           wkSendingMsg.isCanResend = false;
-        } else {
-          var nowTime =
-              (DateTime.now().millisecondsSinceEpoch / 1000).truncate();
+          continue;
+        }
+        if (wkSendingMsg.sendCount == 5 && wkSendingMsg.isCanResend) {
+          WKIM.shared.messageManager.updateMsgStatusFail(
+            key,
+            clientMsgNO: wkSendingMsg.sendPacket.clientMsgNO,
+          );
+          wkSendingMsg.isCanResend = false;
+        } else if (wkSendingMsg.isCanResend) {
+          var nowTime = (nowProvider().millisecondsSinceEpoch / 1000).truncate();
           if (nowTime - wkSendingMsg.sendTime > 10) {
-            wkSendingMsg.sendTime =
-                (DateTime.now().millisecondsSinceEpoch / 1000).truncate();
+            wkSendingMsg.sendTime = nowTime;
             wkSendingMsg.sendCount++;
             _sendingMsgMap[key] = wkSendingMsg;
             _sendPacket(wkSendingMsg.sendPacket);
@@ -648,9 +787,8 @@ class WKConnectionManager {
   }
 }
 
-Future<String> _getDeviceID() async {
+Future<String> _getDeviceID(String wkUid) async {
   SharedPreferences preferences = await SharedPreferences.getInstance();
-  String wkUid = WKIM.shared.options.uid!;
   String key = "${wkUid}_device_id";
   var deviceID = preferences.getString(key);
   if (deviceID == null || deviceID == "") {
@@ -662,11 +800,19 @@ Future<String> _getDeviceID() async {
 
 class SendingMsg {
   SendPacket sendPacket;
+  String uid;
+  int sessionId;
   int sendCount = 0;
   int sendTime = 0;
   bool isCanResend = true;
-  SendingMsg(this.sendPacket) {
-    sendTime = (DateTime.now().millisecondsSinceEpoch / 1000).truncate();
+  SendingMsg(
+    this.sendPacket, {
+    this.uid = '',
+    this.sessionId = 0,
+    DateTime? now,
+  }) {
+    sendTime =
+        ((now ?? DateTime.now()).millisecondsSinceEpoch / 1000).truncate();
   }
 }
 
