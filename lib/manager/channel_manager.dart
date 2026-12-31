@@ -81,6 +81,10 @@ class WKChannelManager {
     });
   }
 
+  void clearCache() {
+    _list.clear();
+  }
+
   void addOrUpdateChannel(WKChannel channel) {
     _updateChannel(channel);
     _setRefresh(channel);

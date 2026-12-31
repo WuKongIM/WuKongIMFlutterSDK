@@ -543,6 +543,10 @@ class WKMessageManager {
     });
   }
 
+  void stopCheckMsgNeedUploadTimer() {
+    _stopCheckMsgNeedUploadTimer();
+  }
+
   _stopCheckMsgNeedUploadTimer() {
     if (checkMsgNeedUploadTimer != null) {
       checkMsgNeedUploadTimer!.cancel();
@@ -603,11 +607,17 @@ class WKMessageManager {
   }
 
   sendMessage(WKMessageContent messageContent, WKChannel channel) async {
-    sendWithOption(messageContent, channel, WKSendOptions());
+    await sendWithOption(messageContent, channel, WKSendOptions());
   }
 
   sendWithOption(WKMessageContent messageContent, WKChannel channel,
       WKSendOptions options) async {
+    final sendUid = WKIM.shared.options.uid ?? '';
+    final sendSessionId = WKIM.shared.connectionManager.accountSessionId;
+    if (sendUid.isEmpty) {
+      Logs.debug('当前未登录，忽略发送消息');
+      return;
+    }
     WKMsg wkMsg = WKMsg();
     wkMsg.setting = options.setting;
     wkMsg.header = options.header;
@@ -619,25 +629,41 @@ class WKMessageManager {
     }
     wkMsg.channelID = channel.channelID;
     wkMsg.channelType = channel.channelType;
-    wkMsg.fromUID = WKIM.shared.options.uid!;
+    wkMsg.fromUID = sendUid;
     wkMsg.contentType = messageContent.contentType;
 
     wkMsg.content = _getSendPayload(wkMsg);
     wkMsg.setChannelInfo(channel);
     WKChannel? from = await WKIM.shared.channelManager
         .getChannel(wkMsg.fromUID, WKChannelType.personal);
+    if (!WKIM.shared.connectionManager
+        .isActiveAccountSession(sendUid, sendSessionId)) {
+      return;
+    }
     if (from != null) {
       wkMsg.setFrom(from);
     }
     if (!options.header.noPersist) {
       int tempOrderSeq = await MessageDB.shared
           .queryMaxOrderSeq(wkMsg.channelID, wkMsg.channelType);
+      if (!WKIM.shared.connectionManager
+          .isActiveAccountSession(sendUid, sendSessionId)) {
+        return;
+      }
       wkMsg.orderSeq = tempOrderSeq + 1;
       int row = await saveMsg(wkMsg);
       wkMsg.clientSeq = row;
+      if (!WKIM.shared.connectionManager
+          .isActiveAccountSession(sendUid, sendSessionId)) {
+        return;
+      }
       if (row > 0) {
         WKUIConversationMsg? uiMsg =
             await WKIM.shared.conversationManager.saveWithWKMsg(wkMsg, 0);
+        if (!WKIM.shared.connectionManager
+            .isActiveAccountSession(sendUid, sendSessionId)) {
+          return;
+        }
         WKIM.shared.messageManager.setOnMsgInserted(wkMsg);
         if (uiMsg != null) {
           List<WKUIConversationMsg> uiMsgs = [];
@@ -651,9 +677,15 @@ class WKMessageManager {
       // 附件消息
       if (_uploadAttachmentBack != null) {
         _uploadAttachmentBack!(wkMsg, (isSuccess, uploadedMsg) {
+          if (!WKIM.shared.connectionManager
+              .isActiveAccountSession(sendUid, sendSessionId)) {
+            Logs.debug('账号已切换或退出，忽略旧账号附件上传回调：${wkMsg.clientMsgNO}');
+            return;
+          }
           if (!isSuccess) {
             wkMsg.status = WKSendMsgResult.sendFail;
-            updateMsgStatusFail(wkMsg.clientSeq);
+            updateMsgStatusFail(wkMsg.clientSeq,
+                clientMsgNO: wkMsg.clientMsgNO);
             return;
           }
           // 重新编码消息正文
@@ -695,7 +727,7 @@ class WKMessageManager {
     var options = WKSendOptions();
     options.setting = setting;
     options.header = header;
-    sendWithOption(messageContent, channel, options);
+    await sendWithOption(messageContent, channel, options);
   }
 
   String _getSendPayload(WKMsg wkMsg) {
@@ -738,9 +770,21 @@ class WKMessageManager {
   }
 
   updateSendResult(
-      String messageID, int clientSeq, int messageSeq, int reasonCode) async {
+      String messageID, int clientSeq, int messageSeq, int reasonCode,
+      {String? clientMsgNO}) async {
+    final uid = WKIM.shared.options.uid ?? '';
+    final sessionId = WKIM.shared.connectionManager.accountSessionId;
     WKMsg? wkMsg = await MessageDB.shared.queryWithClientSeq(clientSeq);
+    if (uid.isNotEmpty &&
+        !WKIM.shared.connectionManager.isActiveAccountSession(uid, sessionId)) {
+      return;
+    }
     if (wkMsg != null) {
+      if (clientMsgNO != null &&
+          clientMsgNO.isNotEmpty &&
+          wkMsg.clientMsgNO != clientMsgNO) {
+        return;
+      }
       wkMsg.messageID = messageID;
       wkMsg.messageSeq = messageSeq;
       wkMsg.status = reasonCode;
@@ -750,6 +794,11 @@ class WKMessageManager {
       map['status'] = reasonCode;
       int orderSeq = await WKIM.shared.messageManager
           .getMessageOrderSeq(messageSeq, wkMsg.channelID, wkMsg.channelType);
+      if (uid.isNotEmpty &&
+          !WKIM.shared.connectionManager
+              .isActiveAccountSession(uid, sessionId)) {
+        return;
+      }
       map['order_seq'] = orderSeq;
       await MessageDB.shared.updateMsgWithField(map, clientSeq);
       wkMsg.orderSeq = orderSeq;
@@ -760,16 +809,35 @@ class WKMessageManager {
     }
   }
 
-  updateMsgStatusFail(int clientMsgSeq) async {
+  updateMsgStatusFail(int clientMsgSeq, {String? clientMsgNO}) async {
+    final uid = WKIM.shared.options.uid ?? '';
+    final sessionId = WKIM.shared.connectionManager.accountSessionId;
     var map = <String, Object>{};
     map['status'] = WKSendMsgResult.sendFail;
-    int row = await MessageDB.shared.updateMsgWithField(map, clientMsgSeq);
+    int row;
+    if (clientMsgNO != null && clientMsgNO.isNotEmpty) {
+      row = await MessageDB.shared.updateSendingMsgStatusWithClientSeqAndNo(
+          map, clientMsgSeq, clientMsgNO);
+    } else {
+      row = await MessageDB.shared.updateMsgWithField(map, clientMsgSeq);
+    }
     if (row > 0) {
-      MessageDB.shared.queryWithClientSeq(clientMsgSeq).then((wkMsg) {
-        if (wkMsg != null) {
-          setRefreshMsg(wkMsg);
-        }
-      });
+      if (uid.isNotEmpty &&
+          !WKIM.shared.connectionManager
+              .isActiveAccountSession(uid, sessionId)) {
+        return;
+      }
+      final wkMsg = (clientMsgNO != null && clientMsgNO.isNotEmpty)
+          ? await MessageDB.shared.queryWithClientMsgNo(clientMsgNO)
+          : await MessageDB.shared.queryWithClientSeq(clientMsgSeq);
+      if (uid.isNotEmpty &&
+          !WKIM.shared.connectionManager
+              .isActiveAccountSession(uid, sessionId)) {
+        return;
+      }
+      if (wkMsg != null) {
+        setRefreshMsg(wkMsg);
+      }
     }
   }
 
@@ -792,8 +860,8 @@ class WKMessageManager {
     }
   }
 
-  updateSendingMsgFail() {
-    MessageDB.shared.updateSendingMsgFail();
+  Future<int> updateSendingMsgFail() {
+    return MessageDB.shared.updateSendingMsgFail();
   }
 
   updateLocalExtraWithClientMsgNo(
